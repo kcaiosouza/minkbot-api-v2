@@ -1,0 +1,39 @@
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: minkbot-postgres
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: minkbot
+      POSTGRES_PASSWORD: minkbot_secret
+      POSTGRES_DB: minkbot_v2
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U minkbot -d minkbot_v2"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build: .
+    container_name: minkbot-api-v2
+    restart: unless-stopped
+    ports:
+      - "3333:3333"
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql://minkbot:minkbot_secret@postgres:5432/minkbot_v2?schema=public
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./cert:/app/cert:ro
+
+volumes:
+  postgres_data:
