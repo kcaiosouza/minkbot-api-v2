@@ -2,48 +2,45 @@ import { PrismaClient } from "@prisma/client";
 
 const prisma = new PrismaClient();
 
+// IMPORTANTE: slugs, limites e preços devem bater com CATALOG_FALLBACK em minkbot-next/src/services/api.ts
+// e com os slugs usados pelo bot em MinkBot/src/commands.js.
 const features = [
-  // Figurinhas & Audio
-  { slug: "figurinha", name: "Criar Figurinhas", category: "sticker", is_free_by_default: false, free_monthly_limit: 10, addon_price: 4.90 },
+  // Figurinhas
+  { slug: "figurinha", name: "Figurinha Instantânea", category: "sticker", is_free_by_default: false, free_monthly_limit: 10, addon_price: 4.90 },
   { slug: "figurinhasom", name: "Figurinha com Som", category: "sticker", is_free_by_default: false, free_monthly_limit: 3, addon_price: 7.90 },
 
-  // Jogos & Basic Utilities (Free by default, addon_price: 0)
-  { slug: "adedonha", name: "Adedonha", category: "games", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
-  { slug: "caracoroa", name: "Cara ou Coroa", category: "games", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
-  { slug: "eununca", name: "Eu Nunca", category: "games", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
-  { slug: "gaydometro", name: "Gaydômetro", category: "games", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
-  { slug: "match", name: "Match Amoroso", category: "games", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
-  { slug: "depressao", name: "Medidor de Depressão", category: "games", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
+  // Jogos & utilidades básicas (grátis e ilimitados)
+  // "adedonha" é o pacote de jogos: -adedonha, -eununca, -cc, -gaydometro, -match
+  { slug: "adedonha", name: "Adedonha & Jogos", category: "games", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
+  { slug: "depressao", name: "Mensagens Desmotivacionais", category: "games", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
   { slug: "whatwatch", name: "WhatWatch (Quiz/Filmes)", category: "games", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
   { slug: "tomarnocu", name: "Tomar No Cu", category: "games", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
-  { slug: "cep", name: "Consulta CEP", category: "utility", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
-  { slug: "cotacao", name: "Cotação de Moedas", category: "utility", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
-  { slug: "feriados", name: "Feriados Nacionais", category: "utility", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
-  { slug: "rachar", name: "Rachar Conta", category: "utility", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
-  { slug: "boasvindas", name: "Boas Vindas Customizadas", category: "moderation", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
+  { slug: "cep", name: "Busca CEP Instantânea", category: "utility", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
+  { slug: "cotacao", name: "Cotações & Cripto", category: "utility", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
+  { slug: "feriados", name: "Calendário de Feriados", category: "utility", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
+  { slug: "rachar", name: "Rachar Conta do Rolê", category: "utility", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
+  { slug: "boasvindas", name: "Boas-vindas Automáticas", category: "moderation", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
   { slug: "gcpf", name: "Gerador de CPF", category: "utility", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
   { slug: "vcpf", name: "Validador de CPF", category: "utility", is_free_by_default: true, free_monthly_limit: null, addon_price: 0 },
 
-  // Intermediate Utilities / Moderation / Stickers
-  { slug: "cnpj", name: "Consulta CNPJ", category: "utility", is_free_by_default: false, free_monthly_limit: 5, addon_price: 3.90 },
-  { slug: "fipe", name: "Tabela FIPE", category: "utility", is_free_by_default: false, free_monthly_limit: 5, addon_price: 3.90 },
-  { slug: "infoplaca", name: "Consulta Placa Veículo", category: "utility", is_free_by_default: false, free_monthly_limit: 5, addon_price: 5.90 },
+  // Utilidades intermediárias / moderação
+  { slug: "cnpj", name: "Consulta CNPJ Receita", category: "utility", is_free_by_default: false, free_monthly_limit: 5, addon_price: 3.90 },
+  { slug: "fipe", name: "Tabela FIPE Veículos", category: "utility", is_free_by_default: false, free_monthly_limit: 5, addon_price: 3.90 },
+  { slug: "infoplaca", name: "Consulta Placa Veicular", category: "utility", is_free_by_default: false, free_monthly_limit: 2, addon_price: 5.90 },
   { slug: "infouser", name: "Informações de Usuário", category: "utility", is_free_by_default: false, free_monthly_limit: 5, addon_price: 2.90 },
-  { slug: "lembrete", name: "Lembretes", category: "utility", is_free_by_default: false, free_monthly_limit: 5, addon_price: 2.90 },
+  { slug: "lembrete", name: "Lembretes Inteligentes", category: "utility", is_free_by_default: false, free_monthly_limit: 5, addon_price: 2.90 },
   { slug: "sorteio", name: "Sorteio no Grupo", category: "moderation", is_free_by_default: false, free_monthly_limit: 3, addon_price: 2.90 },
-  { slug: "marcartodos", name: "Marcar Todos", category: "utility", is_free_by_default: false, free_monthly_limit: 5, addon_price: 2.90 },
-  { slug: "antilink", name: "Antilink", category: "moderation", is_free_by_default: false, free_monthly_limit: 3, addon_price: 4.90 },
+  { slug: "marcartodos", name: "Marcar Todos", category: "moderation", is_free_by_default: false, free_monthly_limit: 5, addon_price: 2.90 },
+  { slug: "antilink", name: "Proteção Anti-Link", category: "moderation", is_free_by_default: false, free_monthly_limit: 0, addon_price: 4.90 },
   { slug: "roletarussa", name: "Roleta Russa", category: "moderation", is_free_by_default: false, free_monthly_limit: 3, addon_price: 3.90 },
 
-  // Heavy AI, Audio & Image processing
-  { slug: "mink", name: "Assistente IA Mink", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 12.90 },
-  { slug: "resumo", name: "Resumo de Texto/Áudio", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 11.90 },
-  { slug: "imagine", name: "Gerar Imagem IA", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 9.90 },
-  { slug: "mehumilhe", name: "Me Humilhe (IA)", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 8.90 },
-  { slug: "removerbg", name: "Remover Fundo de Imagem", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 7.90 },
-  { slug: "ytaudio", name: "Baixar Áudio do YouTube", category: "media", is_free_by_default: false, free_monthly_limit: 2, addon_price: 6.90 },
-  { slug: "apt", name: "Áudio APT", category: "media", is_free_by_default: false, free_monthly_limit: 2, addon_price: 6.90 },
-  { slug: "tpa", name: "Áudio TPA", category: "media", is_free_by_default: false, free_monthly_limit: 2, addon_price: 6.90 },
+  // IA e processamento pesado
+  { slug: "mink", name: "Mink AI (GPT-4o)", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 12.90 },
+  { slug: "resumo", name: "Resumo Inteligente com IA", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 11.90 },
+  { slug: "imagine", name: "Gerador de Imagens IA", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 9.90 },
+  { slug: "mehumilhe", name: "Roast / Stand-up IA", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 8.90 },
+  // "ytaudio" é o pacote: -yta, -apt, -tpa, -removerbg
+  { slug: "ytaudio", name: "YouTube, Voz & Memes", category: "media", is_free_by_default: false, free_monthly_limit: 2, addon_price: 8.90 },
   { slug: "vozfina", name: "Modificador de Voz (Fina)", category: "media", is_free_by_default: false, free_monthly_limit: 2, addon_price: 4.90 },
   { slug: "estourar", name: "Estourar Áudio", category: "media", is_free_by_default: false, free_monthly_limit: 2, addon_price: 4.90 },
   { slug: "bolsonaro", name: "Frases Bolsonaro", category: "media", is_free_by_default: false, free_monthly_limit: 2, addon_price: 4.90 },

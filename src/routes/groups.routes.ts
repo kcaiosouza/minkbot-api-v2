@@ -2,7 +2,8 @@ import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import crypto from 'crypto';
 import { prisma, getCurrentPeriod, generateClaimCode } from '../lib/prisma.js';
-import { verifyJwt } from '../middlewares/auth.js';
+import { verifyJwt, verifyBotKey } from '../middlewares/auth.js';
+import { expirePlanIfNeeded, planIdOf } from '../lib/groups.js';
 
 const createGroupSchema = z.object({
   name: z.string().min(1),
@@ -198,8 +199,33 @@ export async function groupsRoutes(app: FastifyInstance) {
     return reply.send({ features: updatedFeatures });
   });
 
-  // Legacy/Bot compatibility routes (no JWT required)
-  app.get('/groupwid/:group_id', async (request: FastifyRequest, reply: FastifyReply) => {
+  /**
+   * Rota pública usada pela página de pagamento (link enviado pelo -comprar).
+   * Retorna só o mínimo — nunca claim_code, owner ou group_wid (o claim_code permitiria tomar o grupo).
+   */
+  app.get('/group/:id', async (request: FastifyRequest, reply: FastifyReply) => {
+    const { id } = request.params as { id: string };
+    if (!z.string().uuid().safeParse(id).success) {
+      return reply.status(404).send({ error: 'Grupo não encontrado' });
+    }
+
+    const found = await prisma.group.findUnique({ where: { id } });
+    if (!found) {
+      return reply.status(404).send({ error: 'Grupo não encontrado' });
+    }
+    const group = await expirePlanIfNeeded(found);
+
+    return reply.send({
+      id: group.id,
+      group_name: group.name,
+      plan_type: group.plan_type,
+      plan_id: planIdOf(group.plan_type),
+      plan_expires_at: group.plan_expires_at,
+    });
+  });
+
+  // Legacy/Bot compatibility routes (exigem x-bot-key)
+  app.get('/groupwid/:group_id', { preHandler: [verifyBotKey] }, async (request: FastifyRequest, reply: FastifyReply) => {
     const { group_id } = request.params as { group_id: string };
 
     const group = await prisma.group.findUnique({
@@ -220,7 +246,7 @@ export async function groupsRoutes(app: FastifyInstance) {
     return reply.send({ ...group, plan_id: planId });
   });
 
-  app.post('/group', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.post('/group', { preHandler: [verifyBotKey] }, async (request: FastifyRequest, reply: FastifyReply) => {
     const parsed = legacyGroupSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({ error: 'Dados inválidos', details: parsed.error.format() });
@@ -244,7 +270,7 @@ export async function groupsRoutes(app: FastifyInstance) {
     return reply.status(201).send({ success: true });
   });
 
-  app.post('/group/name', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.post('/group/name', { preHandler: [verifyBotKey] }, async (request: FastifyRequest, reply: FastifyReply) => {
     const parsed = legacyGroupNameSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({ error: 'Dados inválidos', details: parsed.error.format() });
@@ -272,7 +298,7 @@ export async function groupsRoutes(app: FastifyInstance) {
     return reply.send({ success: true });
   });
 
-  app.get('/verify_plan/:group_id', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.get('/verify_plan/:group_id', { preHandler: [verifyBotKey] }, async (request: FastifyRequest, reply: FastifyReply) => {
     const { group_id } = request.params as { group_id: string };
 
     let group = await prisma.group.findUnique({ where: { group_wid: group_id } });
@@ -297,7 +323,7 @@ export async function groupsRoutes(app: FastifyInstance) {
     return reply.send({ plan_type: group.plan_type, plan_id: planId });
   });
 
-  app.get('/usage', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.get('/usage', { preHandler: [verifyBotKey] }, async (request: FastifyRequest, reply: FastifyReply) => {
     const parsed = usageQuerySchema.safeParse(request.query);
     if (!parsed.success) {
       return reply.status(400).send({ error: 'Dados inválidos', details: parsed.error.format() });

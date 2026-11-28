@@ -4,6 +4,7 @@ import axios from 'axios';
 
 let cachedToken: string | null = null;
 let tokenExpiresAt = 0;
+let cachedAgent: https.Agent | null = null;
 
 export interface PixChargeParams {
   amount: number;
@@ -12,41 +13,47 @@ export interface PixChargeParams {
   description: string;
 }
 
-export async function getEfiToken(): Promise<string> {
-  if (cachedToken && Date.now() < tokenExpiresAt) {
-    return cachedToken;
-  }
+function getBaseURL() {
+  const isSandbox = process.env.EFI_SANDBOX === 'true';
+  return isSandbox ? 'https://pix-h.api.efipay.com.br' : 'https://pix.api.efipay.com.br';
+}
+
+function getAgent(): https.Agent {
+  if (cachedAgent) return cachedAgent;
 
   const certPath = process.env.EFI_CERT_PATH || './cert/producao-747176-MinkBot-PROD.p12';
   let certificado: Buffer;
   try {
     certificado = fs.readFileSync(certPath);
   } catch (err) {
-    // If cert file doesn't exist locally yet, fallback or throw clearly
     throw new Error(`Certificado Efí não encontrado em ${certPath}`);
   }
 
-  const agent = new https.Agent({
+  cachedAgent = new https.Agent({
     pfx: certificado,
     passphrase: '',
   });
+  return cachedAgent;
+}
+
+export async function getEfiToken(): Promise<string> {
+  if (cachedToken && Date.now() < tokenExpiresAt) {
+    return cachedToken;
+  }
 
   const clientId = process.env.EFI_CLIENT_ID || '';
   const clientSecret = process.env.EFI_CLIENT_SECRET || '';
   const credentials = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
 
-  const isSandbox = process.env.EFI_SANDBOX === 'true';
-  const baseURL = isSandbox ? 'https://pix-h.api.efipay.com.br' : 'https://pix.api.efipay.com.br';
-
   const response = await axios.post(
-    `${baseURL}/oauth/token`,
+    `${getBaseURL()}/oauth/token`,
     { grant_type: 'client_credentials' },
     {
       headers: {
         Authorization: `Basic ${credentials}`,
         'Content-Type': 'application/json',
       },
-      httpsAgent: agent,
+      httpsAgent: getAgent(),
     }
   );
 
@@ -58,15 +65,6 @@ export async function getEfiToken(): Promise<string> {
 
 export async function createPixCharge(params: PixChargeParams) {
   const token = await getEfiToken();
-  const certPath = process.env.EFI_CERT_PATH || './cert/producao-747176-MinkBot-PROD.p12';
-  const certificado = fs.readFileSync(certPath);
-  const agent = new https.Agent({
-    pfx: certificado,
-    passphrase: '',
-  });
-
-  const isSandbox = process.env.EFI_SANDBOX === 'true';
-  const baseURL = isSandbox ? 'https://pix-h.api.efipay.com.br' : 'https://pix.api.efipay.com.br';
 
   const body = {
     calendario: { expiracao: 3600 },
@@ -81,19 +79,39 @@ export async function createPixCharge(params: PixChargeParams) {
     solicitacaoPagador: params.description,
   };
 
-  const response = await axios.post(`${baseURL}/v2/cob`, body, {
+  const response = await axios.post(`${getBaseURL()}/v2/cob`, body, {
     headers: {
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
     },
-    httpsAgent: agent,
+    httpsAgent: getAgent(),
   });
 
   const data = response.data;
   return {
-    txid: data.txid,
-    status: data.status,
-    pixCopyPaste: data.pixCopiaECola,
+    txid: data.txid as string,
+    status: data.status as string,
+    pixCopyPaste: data.pixCopiaECola as string,
+    raw: data,
+  };
+}
+
+/**
+ * Consulta a cobrança diretamente na Efí. Usado para confirmar pagamentos:
+ * o corpo do webhook nunca é tomado como verdade.
+ */
+export async function getPixCharge(txid: string) {
+  const token = await getEfiToken();
+  const response = await axios.get(`${getBaseURL()}/v2/cob/${encodeURIComponent(txid)}`, {
+    headers: { Authorization: `Bearer ${token}` },
+    httpsAgent: getAgent(),
+  });
+
+  const data = response.data;
+  return {
+    txid: data.txid as string,
+    status: data.status as string, // ATIVA | CONCLUIDA | REMOVIDA_PELO_USUARIO_RECEBEDOR | REMOVIDA_PELO_PSP
+    amount: Number(data?.valor?.original ?? 0),
     raw: data,
   };
 }

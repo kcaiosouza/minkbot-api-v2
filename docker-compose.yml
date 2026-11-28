@@ -1,15 +1,14 @@
-version: '3.8'
-
 services:
   postgres:
     image: postgres:16-alpine
     container_name: minkbot-postgres
     restart: unless-stopped
     ports:
-      - "5432:5432"
+      # Só escuta em localhost por padrão. Para acessar de fora, defina POSTGRES_BIND=0.0.0.0 no .env.
+      - "${POSTGRES_BIND:-127.0.0.1}:5432:5432"
     environment:
       POSTGRES_USER: minkbot
-      POSTGRES_PASSWORD: minkbot_secret
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no .env}
       POSTGRES_DB: minkbot_v2
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -28,7 +27,7 @@ services:
     env_file:
       - .env
     environment:
-      - DATABASE_URL=postgresql://minkbot:minkbot_secret@postgres:5432/minkbot_v2?schema=public
+      - DATABASE_URL=postgresql://minkbot:${POSTGRES_PASSWORD}@postgres:5432/minkbot_v2?schema=public
     depends_on:
       postgres:
         condition: service_healthy

@@ -10,16 +10,26 @@ import { paymentsRoutes } from './routes/payments.routes.js';
 
 const app = Fastify({
   logger: true,
+  // Atrás de proxy reverso (nginx/traefik) para request.ip correto nos logs.
+  trustProxy: true,
 });
 
+const REQUIRED_ENV = ['JWT_SECRET', 'BOT_API_KEY', 'DATABASE_URL'];
+
 const start = async () => {
+  const missing = REQUIRED_ENV.filter((key) => !process.env[key]);
+  if (missing.length) {
+    console.error(`Variáveis de ambiente obrigatórias ausentes: ${missing.join(', ')}`);
+    process.exit(1);
+  }
+
   try {
     await app.register(cors, {
       origin: true,
     });
 
     await app.register(jwt, {
-      secret: process.env.JWT_SECRET || 'minkbot-v2-secret',
+      secret: process.env.JWT_SECRET!,
     });
 
     // Register routes
