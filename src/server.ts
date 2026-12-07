@@ -26,6 +26,8 @@ const start = async () => {
   try {
     await app.register(cors, {
       origin: true,
+      // O padrão do @fastify/cors 11 é só GET, HEAD e POST; o painel usa PUT.
+      methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'],
     });
 
     await app.register(jwt, {

@@ -177,8 +177,10 @@ export async function paymentsRoutes(app: FastifyInstance) {
       });
     } catch (err: any) {
       const errCode = String(err?.response?.status || err?.code || 'EFI_ERROR');
-      const errMsg = err?.response?.data?.mensagem || err?.message || 'Erro ao gerar cobrança Pix';
+      const errMsg = err?.message || 'Erro ao gerar cobrança Pix';
       const rawErr = err?.response?.data || { message: err?.message };
+
+      request.log.error({ groupId: group.id, errCode, errMsg }, 'Falha ao gerar cobrança Pix');
 
       const failedPayment = await prisma.payment.create({
         data: {

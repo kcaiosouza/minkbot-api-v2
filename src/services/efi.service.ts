@@ -1,6 +1,6 @@
 import fs from 'fs';
 import https from 'https';
-import axios from 'axios';
+import axios, { AxiosRequestConfig } from 'axios';
 
 let cachedToken: string | null = null;
 let tokenExpiresAt = 0;
@@ -13,20 +13,63 @@ export interface PixChargeParams {
   description: string;
 }
 
+/**
+ * Erro da Efí sem o `config` do axios, que carrega credenciais, token e certificado
+ * e acabaria nos logs. Mantém `response.status`/`response.data`.
+ */
+export class EfiError extends Error {
+  constructor(message: string, public response?: { status: number; data: any }) {
+    super(message);
+    this.name = 'EfiError';
+  }
+}
+
+/** Remove espaços e aspas em volta: nem todo jeito de carregar o .env (ex.: docker run --env-file) tira as aspas. */
+function readEnv(key: string): string {
+  return (process.env[key] ?? '').trim().replace(/^["']|["']$/g, '').trim();
+}
+
+function requireEnv(key: string): string {
+  const value = readEnv(key);
+  if (!value) throw new EfiError(`Variável ${key} não configurada`);
+  return value;
+}
+
+function isSandbox() {
+  return readEnv('EFI_SANDBOX') === 'true';
+}
+
+async function efiRequest(step: string, config: AxiosRequestConfig): Promise<any> {
+  const httpsAgent = getAgent();
+  try {
+    const response = await axios({ baseURL: getBaseURL(), httpsAgent, ...config });
+    return response.data;
+  } catch (err: any) {
+    const status: number | undefined = err?.response?.status;
+    if (status === 401) cachedToken = null;
+
+    const data = err?.response?.data;
+    const reason = data?.mensagem || data?.error_description || data?.message || err?.code || err?.message;
+    throw new EfiError(
+      `Efí (${isSandbox() ? 'homologação' : 'produção'}) falhou em "${step}"${status ? ` [${status}]` : ''}: ${reason}`,
+      status ? { status, data } : undefined
+    );
+  }
+}
+
 function getBaseURL() {
-  const isSandbox = process.env.EFI_SANDBOX === 'true';
-  return isSandbox ? 'https://pix-h.api.efipay.com.br' : 'https://pix.api.efipay.com.br';
+  return isSandbox() ? 'https://pix-h.api.efipay.com.br' : 'https://pix.api.efipay.com.br';
 }
 
 function getAgent(): https.Agent {
   if (cachedAgent) return cachedAgent;
 
-  const certPath = process.env.EFI_CERT_PATH || './cert/producao-747176-MinkBot-PROD.p12';
+  const certPath = readEnv('EFI_CERT_PATH') || './cert/producao-747176-MinkBot-PROD.p12';
   let certificado: Buffer;
   try {
     certificado = fs.readFileSync(certPath);
   } catch (err) {
-    throw new Error(`Certificado Efí não encontrado em ${certPath}`);
+    throw new EfiError(`Certificado Efí não encontrado em ${certPath}`);
   }
 
   cachedAgent = new https.Agent({
@@ -41,25 +84,23 @@ export async function getEfiToken(): Promise<string> {
     return cachedToken;
   }
 
-  const clientId = process.env.EFI_CLIENT_ID || '';
-  const clientSecret = process.env.EFI_CLIENT_SECRET || '';
+  const clientId = requireEnv('EFI_CLIENT_ID');
+  const clientSecret = requireEnv('EFI_CLIENT_SECRET');
   const credentials = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
 
-  const response = await axios.post(
-    `${getBaseURL()}/oauth/token`,
-    { grant_type: 'client_credentials' },
-    {
-      headers: {
-        Authorization: `Basic ${credentials}`,
-        'Content-Type': 'application/json',
-      },
-      httpsAgent: getAgent(),
-    }
-  );
+  const data = await efiRequest('autenticação', {
+    method: 'POST',
+    url: '/oauth/token',
+    data: { grant_type: 'client_credentials' },
+    headers: {
+      Authorization: `Basic ${credentials}`,
+      'Content-Type': 'application/json',
+    },
+  });
 
-  cachedToken = response.data.access_token;
+  cachedToken = data.access_token;
   // Expire 1 minute early
-  tokenExpiresAt = Date.now() + (response.data.expires_in - 60) * 1000;
+  tokenExpiresAt = Date.now() + (data.expires_in - 60) * 1000;
   return cachedToken!;
 }
 
@@ -75,19 +116,20 @@ export async function createPixCharge(params: PixChargeParams) {
     valor: {
       original: params.amount.toFixed(2),
     },
-    chave: process.env.EFI_PIX_KEY || '',
+    chave: requireEnv('EFI_PIX_KEY'),
     solicitacaoPagador: params.description,
   };
 
-  const response = await axios.post(`${getBaseURL()}/v2/cob`, body, {
+  const data = await efiRequest('criar cobrança', {
+    method: 'POST',
+    url: '/v2/cob',
+    data: body,
     headers: {
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
     },
-    httpsAgent: getAgent(),
   });
 
-  const data = response.data;
   return {
     txid: data.txid as string,
     status: data.status as string,
@@ -102,12 +144,12 @@ export async function createPixCharge(params: PixChargeParams) {
  */
 export async function getPixCharge(txid: string) {
   const token = await getEfiToken();
-  const response = await axios.get(`${getBaseURL()}/v2/cob/${encodeURIComponent(txid)}`, {
+  const data = await efiRequest('consultar cobrança', {
+    method: 'GET',
+    url: `/v2/cob/${encodeURIComponent(txid)}`,
     headers: { Authorization: `Bearer ${token}` },
-    httpsAgent: getAgent(),
   });
 
-  const data = response.data;
   return {
     txid: data.txid as string,
     status: data.status as string, // ATIVA | CONCLUIDA | REMOVIDA_PELO_USUARIO_RECEBEDOR | REMOVIDA_PELO_PSP
