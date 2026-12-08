@@ -35,7 +35,7 @@ const features = [
   { slug: "roletarussa", name: "Roleta Russa", category: "moderation", is_free_by_default: false, free_monthly_limit: 3, addon_price: 3.90 },
 
   // IA e processamento pesado
-  { slug: "mink", name: "Mink AI (GPT-4o)", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 12.90 },
+  { slug: "mink", name: "Mink AI", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 12.90 },
   { slug: "resumo", name: "Resumo Inteligente com IA", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 11.90 },
   { slug: "imagine", name: "Gerador de Imagens IA", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 9.90 },
   { slug: "mehumilhe", name: "Roast / Stand-up IA", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 8.90 },

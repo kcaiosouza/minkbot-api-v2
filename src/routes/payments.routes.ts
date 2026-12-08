@@ -1,131 +1,55 @@
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
-import { Payment } from '@prisma/client';
 import { prisma } from '../lib/prisma.js';
-import { computePlanAmount, PLAN_DURATION_MS } from '../lib/pricing.js';
-import { createPixCharge, getPixCharge } from '../services/efi.service.js';
+import { computePlanAmount } from '../lib/pricing.js';
+import { createPixCharge } from '../services/efi.service.js';
+import { canCheckNow, confirmPayment } from '../services/payments.service.js';
+import { withLock } from '../lib/lock.js';
+import { safeEqual } from '../lib/safeEqual.js';
+import { findSessionUserId } from '../lib/session.js';
+import { cpfField, featureSlug, text } from '../lib/validation.js';
+import { publicPaymentSelect } from '../lib/payments.js';
+import { limits } from '../lib/rateLimit.js';
 import { verifyJwt } from '../middlewares/auth.js';
 
 // Obs.: `amount` e `user_id` não são aceitos do cliente — o valor é calculado no servidor.
 const paymentSchema = z.object({
-  group_id: z.string(),
+  group_id: z.string().max(100),
   plan_type: z.enum(['CUSTOM', 'FULL']).optional(),
-  payer_name: z.string().min(3),
-  payer_document: z.string().min(11),
-  selected_features: z.array(z.string()).optional(),
+  payer_name: text(3, 120),
+  payer_document: cpfField,
+  selected_features: z.array(featureSlug).max(100).optional(),
 });
+
+/** Um Pix vale 1h. Só reaproveita o que ainda dá tempo de pagar. */
+const REUSE_WINDOW_MS = 50 * 60 * 1000;
+/** Cobranças por grupo nessa janela. Sem isso, um robô abriria milhares e atrasaria a confirmação de quem paga. */
+const MAX_ATTEMPTS_PER_GROUP = 10;
+const MAX_ATTEMPTS_OWNER = 20;
+const MAX_WEBHOOK_TXIDS = 50;
 
 const webhookSchema = z.object({
   pix: z
     .array(
       z.object({
-        txid: z.string().optional(),
+        txid: z.string().max(100).optional(),
       }).passthrough()
     )
     .optional(),
 });
 
-/** Cobranças Pix expiram em 1h na Efí (calendario.expiracao = 3600). */
-const CHARGE_TTL_MS = 65 * 60 * 1000;
-/** Evita consultar a Efí a cada poll do front. */
-const STATUS_CHECK_INTERVAL_MS = 15 * 1000;
-const lastEfiCheck = new Map<string, number>();
-
-/**
- * Confirma o pagamento consultando a Efí e, se estiver pago, aprova e libera o plano.
- * Idempotente: pode ser chamado pelo webhook e pelo polling ao mesmo tempo.
- */
-async function confirmPayment(payment: Payment, log: FastifyInstance['log']): Promise<Payment> {
-  if (payment.status !== 'PENDING' || !payment.external_id) return payment;
-
-  const charge = await getPixCharge(payment.external_id);
-
-  if (charge.status !== 'CONCLUIDA') {
-    const expired =
-      charge.status.startsWith('REMOVIDA') || Date.now() - payment.created_at.getTime() > CHARGE_TTL_MS;
-    if (expired) {
-      return prisma.payment.update({ where: { id: payment.id }, data: { status: 'EXPIRED' } });
-    }
-    return payment;
-  }
-
-  if (charge.amount + 0.001 < payment.amount) {
-    log.error({ paymentId: payment.id, expected: payment.amount, got: charge.amount }, 'Valor pago menor que o cobrado');
-    return prisma.payment.update({
-      where: { id: payment.id },
-      data: { status: 'FAILED', error_code: 'AMOUNT_MISMATCH', error_message: 'Valor pago menor que o cobrado' },
-    });
-  }
-
-  // Marca como aprovado só se ainda estiver pendente (evita liberar o plano duas vezes).
-  const { count } = await prisma.payment.updateMany({
-    where: { id: payment.id, status: 'PENDING' },
-    data: { status: 'APPROVED', paid_at: new Date() },
-  });
-  if (count === 0) {
-    return (await prisma.payment.findUnique({ where: { id: payment.id } })) ?? payment;
-  }
-
-  const group = await prisma.group.findUnique({ where: { id: payment.group_id } });
-  if (group) {
-    const now = Date.now();
-    const currentExpiry = group.plan_expires_at?.getTime() ?? 0;
-    const hasActivePlan = group.plan_type !== 'FREE' && currentExpiry > now;
-    // Renovação: soma os 30 dias ao vencimento atual em vez de sobrescrever.
-    const base = hasActivePlan ? currentExpiry : now;
-    // Não rebaixa um FULL ativo para CUSTOM.
-    const planType = hasActivePlan && group.plan_type === 'FULL' ? 'FULL' : payment.plan_type;
-
-    await prisma.group.update({
-      where: { id: group.id },
-      data: {
-        plan_type: planType,
-        plan_expires_at: new Date(base + PLAN_DURATION_MS),
-      },
-    });
-  }
-
-  if (payment.selected_features && Array.isArray(payment.selected_features)) {
-    const slugs = payment.selected_features.filter((slug): slug is string => typeof slug === 'string');
-    for (const slug of slugs) {
-      const feature = await prisma.feature.findUnique({ where: { slug } });
-      if (!feature) continue;
-      await prisma.groupFeature.upsert({
-        where: {
-          group_id_feature_slug: {
-            group_id: payment.group_id,
-            feature_slug: feature.slug,
-          },
-        },
-        update: { is_enabled: true },
-        create: {
-          group_id: payment.group_id,
-          feature_slug: feature.slug,
-          is_enabled: true,
-        },
-      });
-    }
-  }
-
-  log.info({ paymentId: payment.id, groupId: payment.group_id }, 'Pagamento aprovado');
-  return (await prisma.payment.findUnique({ where: { id: payment.id } })) ?? payment;
-}
-
 export async function paymentsRoutes(app: FastifyInstance) {
-  app.post('/payments/pix', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.post('/payments/pix', { config: limits.createPix }, async (request: FastifyRequest, reply: FastifyReply) => {
     const parsed = paymentSchema.safeParse(request.body);
     if (!parsed.success) {
-      return reply.status(400).send({ error: 'Dados inválidos', details: parsed.error.format() });
+      const badCpf = parsed.error.issues.some((issue) => issue.path[0] === 'payer_document');
+      return reply.status(400).send({ error: badCpf ? 'CPF inválido. Confira os números.' : 'Dados inválidos. Confira o nome e o CPF.' });
     }
 
     const { group_id, plan_type, payer_name, payer_document, selected_features } = parsed.data;
 
     // Rota pública (link do -comprar), mas se vier logado vincula o pagamento ao usuário.
-    let userId: string | null = null;
-    try {
-      await request.jwtVerify();
-      userId = (request.user as any)?.sub ?? null;
-    } catch {}
+    const userId = await findSessionUserId(request);
 
     const group = await prisma.group.findFirst({
       where: {
@@ -144,75 +68,121 @@ export async function paymentsRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: err.message });
     }
 
-    try {
-      const charge = await createPixCharge({
-        amount: pricing.amount,
-        cpf: payer_document,
-        fullName: payer_name,
-        description: `Assinatura MinkBot - Grupo ${group.name}`,
+    // Um Pix por vez em cada grupo: senão, pedidos simultâneos passariam todos pela checagem abaixo.
+    return withLock(group.id, async () => {
+      const recent = await prisma.payment.findMany({
+        where: {
+          group_id: group.id,
+          status: { in: ['PENDING', 'FAILED'] },
+          created_at: { gte: new Date(Date.now() - REUSE_WINDOW_MS) },
+        },
+        orderBy: { created_at: 'desc' },
       });
 
-      const payment = await prisma.payment.create({
-        data: {
-          group_id: group.id,
-          user_id: userId || group.owner_id,
+      // A mesma pessoa pedindo a mesma coisa de novo: devolve o Pix que já está aberto.
+      const features = pricing.features.slice().sort().join();
+      const reusable = recent.find(
+        (p) =>
+          p.status === 'PENDING' &&
+          p.pix_copy_paste &&
+          p.payer_document === payer_document &&
+          p.payer_name === payer_name &&
+          p.plan_type === pricing.planType &&
+          p.amount === pricing.amount &&
+          (Array.isArray(p.selected_features) ? [...p.selected_features].sort().join() : '') === features
+      );
+      if (reusable) {
+        return reply.status(201).send({
+          payment_id: reusable.id,
+          status: reusable.status,
+          amount: reusable.amount,
+          plan_type: reusable.plan_type,
+          pix_copy_paste: reusable.pix_copy_paste,
+        });
+      }
+
+      const isOwner = userId !== null && userId === group.owner_id;
+      if (recent.length >= (isOwner ? MAX_ATTEMPTS_OWNER : MAX_ATTEMPTS_PER_GROUP)) {
+        return reply.status(429).send({ error: 'Este grupo já tem muitos Pix em aberto. Pague um deles ou tente de novo mais tarde.' });
+      }
+
+      try {
+        const charge = await createPixCharge({
           amount: pricing.amount,
-          plan_type: pricing.planType,
-          status: 'PENDING',
-          external_id: charge.txid,
-          payer_name,
-          payer_document: payer_document.replace(/\D/g, ''),
+          cpf: payer_document,
+          fullName: payer_name,
+          description: `Assinatura MinkBot - Grupo ${group.name}`,
+        });
+
+        const payment = await prisma.payment.create({
+          data: {
+            group_id: group.id,
+            user_id: userId || group.owner_id,
+            amount: pricing.amount,
+            plan_type: pricing.planType,
+            status: 'PENDING',
+            external_id: charge.txid,
+            payer_name,
+            payer_document,
+            pix_copy_paste: charge.pixCopyPaste,
+            raw_response: charge.raw,
+            selected_features: pricing.features.length ? pricing.features : undefined,
+          },
+        });
+
+        return reply.status(201).send({
+          payment_id: payment.id,
+          status: payment.status,
+          amount: payment.amount,
+          plan_type: payment.plan_type,
           pix_copy_paste: charge.pixCopyPaste,
-          raw_response: charge.raw,
-          selected_features: pricing.features.length ? pricing.features : undefined,
-        },
-      });
+        });
+      } catch (err: any) {
+        const errCode = String(err?.response?.status || err?.code || 'EFI_ERROR');
+        const errMsg = err?.message || 'Erro ao gerar cobrança Pix';
+        const rawErr = err?.response?.data || { message: err?.message };
 
-      return reply.status(201).send({
-        payment_id: payment.id,
-        status: payment.status,
-        amount: payment.amount,
-        plan_type: payment.plan_type,
-        pix_copy_paste: charge.pixCopyPaste,
-      });
-    } catch (err: any) {
-      const errCode = String(err?.response?.status || err?.code || 'EFI_ERROR');
-      const errMsg = err?.response?.data?.mensagem || err?.message || 'Erro ao gerar cobrança Pix';
-      const rawErr = err?.response?.data || { message: err?.message };
+        request.log.error({ groupId: group.id, errCode, errMsg }, 'Falha ao gerar cobrança Pix');
 
-      const failedPayment = await prisma.payment.create({
-        data: {
-          group_id: group.id,
-          user_id: userId || group.owner_id,
-          amount: pricing.amount,
-          plan_type: pricing.planType,
-          status: 'FAILED',
-          payer_name,
-          error_code: errCode,
-          error_message: errMsg,
-          raw_response: rawErr,
-          selected_features: pricing.features.length ? pricing.features : undefined,
-        },
-      });
+        const failedPayment = await prisma.payment.create({
+          data: {
+            group_id: group.id,
+            user_id: userId || group.owner_id,
+            amount: pricing.amount,
+            plan_type: pricing.planType,
+            status: 'FAILED',
+            payer_name,
+            error_code: errCode,
+            error_message: errMsg,
+            raw_response: rawErr,
+            selected_features: pricing.features.length ? pricing.features : undefined,
+          },
+        });
 
-      return reply.status(400).send({
-        error: 'Falha ao processar pagamento',
-        payment_id: failedPayment.id,
-        details: failedPayment.error_message,
-      });
-    }
+        // O motivo técnico fica no banco e no log, nunca na resposta.
+        return reply.status(400).send({
+          error:
+            err?.response?.status === 400
+              ? 'Não conseguimos gerar o Pix. Confira o nome e o CPF e tente de novo.'
+              : 'Não conseguimos gerar o Pix agora. Tente de novo em alguns minutos.',
+          payment_id: failedPayment.id,
+        });
+      }
+    });
   });
 
   /**
    * Webhook da Efí. O corpo NÃO é confiável: cada txid é confirmado consultando a cobrança na Efí.
+   * É só um atalho: sem ele, a reconciliação confirma o pagamento em até 1 minuto.
    * A Efí acrescenta "/pix" à URL cadastrada, por isso as duas rotas.
-   * Se EFI_WEBHOOK_SECRET estiver definido, a URL cadastrada deve ter ?hmac=<segredo>.
+   * Se EFI_WEBHOOK_SECRET estiver definido, cadastre a URL com ?hmac=<segredo>&ignorar= (o "ignorar=" evita o "/pix").
    */
   const webhookHandler = async (request: FastifyRequest, reply: FastifyReply) => {
     const secret = process.env.EFI_WEBHOOK_SECRET;
     if (secret) {
-      const provided = (request.query as Record<string, string | undefined>)?.hmac;
-      if (provided !== secret) {
+      // Sem o "ignorar=", o "/pix" da Efí vem grudado no fim do hmac.
+      const provided = (request.query as Record<string, string | undefined>)?.hmac?.replace(/\/pix$/, '');
+      if (!safeEqual(provided ?? '', secret)) {
         request.log.warn('Webhook Efí rejeitado: hmac inválido');
         return reply.status(401).send({ error: 'unauthorized' });
       }
@@ -223,14 +193,15 @@ export async function paymentsRoutes(app: FastifyInstance) {
       return reply.send({ success: true });
     }
 
-    for (const p of parsed.data.pix) {
-      if (!p.txid) continue;
-      const payment = await prisma.payment.findUnique({ where: { external_id: p.txid } });
-      if (!payment) continue;
+    const txids = new Set(parsed.data.pix.flatMap((p) => p.txid ?? []));
+    for (const txid of [...txids].slice(0, MAX_WEBHOOK_TXIDS)) {
+      const payment = await prisma.payment.findUnique({ where: { external_id: txid } });
+      // Sem segredo configurado, qualquer um pode chamar: limita as consultas à Efí.
+      if (payment?.status !== 'PENDING' || (!secret && !canCheckNow(payment.id))) continue;
       try {
         await confirmPayment(payment, request.log);
       } catch (err) {
-        request.log.error({ err, txid: p.txid }, 'Falha ao confirmar pagamento na Efí');
+        request.log.error({ err, txid }, 'Falha ao confirmar pagamento na Efí');
       }
     }
 
@@ -252,18 +223,13 @@ export async function paymentsRoutes(app: FastifyInstance) {
       return reply.status(404).send({ error: 'Pagamento não encontrado' });
     }
 
-    if (payment.status === 'PENDING') {
-      const last = lastEfiCheck.get(payment.id) ?? 0;
-      if (Date.now() - last > STATUS_CHECK_INTERVAL_MS) {
-        lastEfiCheck.set(payment.id, Date.now());
-        try {
-          payment = await confirmPayment(payment, request.log);
-        } catch (err) {
-          request.log.warn({ err, paymentId: payment.id }, 'Não foi possível consultar a cobrança na Efí');
-        }
+    if (payment.status === 'PENDING' && canCheckNow(payment.id)) {
+      try {
+        payment = await confirmPayment(payment, request.log);
+      } catch (err) {
+        request.log.warn({ err, paymentId: payment.id }, 'Não foi possível consultar a cobrança na Efí');
       }
     }
-    if (payment.status !== 'PENDING') lastEfiCheck.delete(payment.id);
 
     return reply.send({
       payment_id: payment.id,
@@ -287,7 +253,7 @@ export async function paymentsRoutes(app: FastifyInstance) {
         OR: [{ user_id: userId }, { group_id: { in: groupIds } }],
       },
       orderBy: { created_at: 'desc' },
-      include: { group: true },
+      select: { ...publicPaymentSelect, group: { select: { id: true, name: true } } },
     });
 
     return reply.send({ payments });
@@ -309,6 +275,7 @@ export async function paymentsRoutes(app: FastifyInstance) {
 
     const payments = await prisma.payment.findMany({
       where: { group_id: group.id },
+      select: publicPaymentSelect,
       orderBy: { created_at: 'desc' },
     });
 

@@ -1,3 +1,4 @@
+import { randomInt } from 'crypto';
 import { PrismaClient } from '@prisma/client';
 
 export const prisma = new PrismaClient();
@@ -9,8 +10,8 @@ export function getCurrentPeriod(): string {
 export function generateClaimCode(): string {
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
   let result = 'MINK-';
-  for (let i = 0; i < 6; i++) {
-    result += chars.charAt(Math.floor(Math.random() * chars.length));
+  for (let i = 0; i < 8; i++) {
+    result += chars.charAt(randomInt(chars.length));
   }
   return result;
 }

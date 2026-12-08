@@ -1,30 +1,30 @@
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
+import { featureSlug, text } from '../lib/validation.js';
 import crypto from 'crypto';
 import { prisma, getCurrentPeriod, generateClaimCode } from '../lib/prisma.js';
 import { verifyJwt, verifyBotKey } from '../middlewares/auth.js';
 import { expirePlanIfNeeded, planIdOf } from '../lib/groups.js';
+import { ClaimError, claimUnownedGroup } from '../lib/claims.js';
+import { publicPaymentSelect } from '../lib/payments.js';
+import { limits } from '../lib/rateLimit.js';
 
 const createGroupSchema = z.object({
-  name: z.string().min(1),
-  group_wid: z.string().optional(),
-  invite_code: z.string().optional(),
-  selected_features: z.array(z.string()).optional(),
+  name: text(1, 100),
+  invite_code: text(0, 100).optional(),
+  selected_features: z.array(featureSlug).max(100).optional(),
 });
 
 const claimGroupSchema = z.object({
-  claim_code: z.string(),
+  claim_code: z.string().max(40),
 });
 
 const updateFeaturesSchema = z.object({
-  features: z.array(
-    z.object({
-      slug: z.string(),
-      is_enabled: z.boolean(),
-      custom_monthly_limit: z.number().nullable().optional(),
-    })
-  ),
+  features: z.array(z.object({ slug: featureSlug, is_enabled: z.boolean() })).max(100),
 });
+
+/** Grupos criados no painel que ainda não foram ligados a um grupo do WhatsApp. */
+const MAX_PENDING_GROUPS = 10;
 
 const legacyGroupSchema = z.object({
   group_id: z.string(),
@@ -57,6 +57,7 @@ export async function groupsRoutes(app: FastifyInstance) {
           where: { period },
         },
         payments: {
+          select: publicPaymentSelect,
           orderBy: { created_at: 'desc' },
           take: 5,
         },
@@ -66,15 +67,21 @@ export async function groupsRoutes(app: FastifyInstance) {
     return reply.send({ groups });
   });
 
-  app.post('/panel/groups', { preHandler: [verifyJwt] }, async (request: FastifyRequest, reply: FastifyReply) => {
+  app.post('/panel/groups', { config: limits.createGroup, preHandler: [verifyJwt] }, async (request: FastifyRequest, reply: FastifyReply) => {
     const userId = (request.user as any).sub;
     const parsed = createGroupSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({ error: 'Dados inválidos', details: parsed.error.format() });
     }
 
-    const { name, group_wid, invite_code, selected_features } = parsed.data;
-    const finalGroupWid = group_wid || `pending_${crypto.randomUUID()}@g.us`;
+    const pending = await prisma.group.count({ where: { owner_id: userId, group_wid: { startsWith: 'pending_' } } });
+    if (pending >= MAX_PENDING_GROUPS) {
+      return reply.status(409).send({ error: 'Você já tem muitos grupos esperando vínculo. Vincule um deles com -vincular antes de criar outro.' });
+    }
+
+    const { name, invite_code, selected_features } = parsed.data;
+    // O WID real só é gravado pelo bot (-vincular): aceitar do cliente deixaria qualquer um virar dono de um grupo.
+    const finalGroupWid = `pending_${crypto.randomUUID()}@g.us`;
     const claimCode = generateClaimCode();
 
     const group = await prisma.group.create({
@@ -88,19 +95,12 @@ export async function groupsRoutes(app: FastifyInstance) {
       },
     });
 
-    if (selected_features && selected_features.length > 0) {
-      for (const slug of selected_features) {
-        const feature = await prisma.feature.findUnique({ where: { slug } });
-        if (feature) {
-          await prisma.groupFeature.create({
-            data: {
-              group_id: group.id,
-              feature_slug: feature.slug,
-              is_enabled: true,
-            },
-          });
-        }
-      }
+    if (selected_features?.length) {
+      const known = await prisma.feature.findMany({ where: { slug: { in: selected_features } }, select: { slug: true } });
+      await prisma.groupFeature.createMany({
+        data: known.map(({ slug }) => ({ group_id: group.id, feature_slug: slug })),
+        skipDuplicates: true,
+      });
     }
 
     const createdGroup = await prisma.group.findUnique({
@@ -113,7 +113,7 @@ export async function groupsRoutes(app: FastifyInstance) {
     return reply.status(201).send({ group: createdGroup, claim_code: claimCode });
   });
 
-  app.post('/panel/groups/claim', { preHandler: [verifyJwt] }, async (request: FastifyRequest, reply: FastifyReply) => {
+  app.post('/panel/groups/claim', { config: limits.claimGroup, preHandler: [verifyJwt] }, async (request: FastifyRequest, reply: FastifyReply) => {
     const userId = (request.user as any).sub;
     const parsed = claimGroupSchema.safeParse(request.body);
     if (!parsed.success) {
@@ -122,18 +122,16 @@ export async function groupsRoutes(app: FastifyInstance) {
 
     const { claim_code } = parsed.data;
 
-    const group = await prisma.group.findUnique({ where: { claim_code } });
-    if (!group) {
-      return reply.status(404).send({ error: 'Código de vínculo inválido ou expirado' });
+    let groupId: string;
+    try {
+      groupId = await claimUnownedGroup(claim_code.trim().toUpperCase(), userId);
+    } catch (err) {
+      if (err instanceof ClaimError) return reply.status(err.status).send({ error: err.message });
+      throw err;
     }
 
-    const newClaimCode = generateClaimCode();
-    const updatedGroup = await prisma.group.update({
-      where: { id: group.id },
-      data: {
-        owner_id: userId,
-        claim_code: newClaimCode,
-      },
+    const updatedGroup = await prisma.group.findUnique({
+      where: { id: groupId },
       include: {
         features: { include: { feature: true } },
       },
@@ -156,45 +154,20 @@ export async function groupsRoutes(app: FastifyInstance) {
       return reply.status(403).send({ error: 'Grupo não encontrado ou sem permissão' });
     }
 
-    const { features } = parsed.data;
-    const updatedFeatures = [];
-
-    for (const item of features) {
-      let feature = await prisma.feature.findUnique({ where: { slug: item.slug } });
-      if (!feature) {
-        feature = await prisma.feature.create({
-          data: {
-            slug: item.slug,
-            name: item.slug,
-            category: 'Geral',
-            is_free_by_default: true,
-            free_monthly_limit: 5,
-          },
+    // Só módulos que existem: o catálogo é global e não pode ser alterado por quem usa o painel.
+    const enabledBySlug = new Map(parsed.data.features.map((f) => [f.slug, f.is_enabled]));
+    const known = await prisma.feature.findMany({ where: { slug: { in: [...enabledBySlug.keys()] } }, select: { slug: true } });
+    const updatedFeatures = await prisma.$transaction(
+      known.map(({ slug }) => {
+        const is_enabled = enabledBySlug.get(slug)!;
+        return prisma.groupFeature.upsert({
+          where: { group_id_feature_slug: { group_id: group.id, feature_slug: slug } },
+          update: { is_enabled },
+          create: { group_id: group.id, feature_slug: slug, is_enabled },
+          include: { feature: true },
         });
-      }
-
-      const groupFeature = await prisma.groupFeature.upsert({
-        where: {
-          group_id_feature_slug: {
-            group_id: group.id,
-            feature_slug: feature.slug,
-          },
-        },
-        update: {
-          is_enabled: item.is_enabled,
-          custom_monthly_limit: item.custom_monthly_limit ?? null,
-        },
-        create: {
-          group_id: group.id,
-          feature_slug: feature.slug,
-          is_enabled: item.is_enabled,
-          custom_monthly_limit: item.custom_monthly_limit ?? null,
-        },
-        include: { feature: true },
-      });
-
-      updatedFeatures.push(groupFeature);
-    }
+      })
+    );
 
     return reply.send({ features: updatedFeatures });
   });
@@ -262,7 +235,6 @@ export async function groupsRoutes(app: FastifyInstance) {
       create: {
         group_wid: group_id,
         name: group_name || group_id,
-        claim_code: generateClaimCode(),
         plan_type: 'FREE',
       },
     });
@@ -284,7 +256,6 @@ export async function groupsRoutes(app: FastifyInstance) {
         data: {
           group_wid: group_id,
           name: group_name,
-          claim_code: generateClaimCode(),
           plan_type: 'FREE',
         },
       });
@@ -301,26 +272,13 @@ export async function groupsRoutes(app: FastifyInstance) {
   app.get('/verify_plan/:group_id', { preHandler: [verifyBotKey] }, async (request: FastifyRequest, reply: FastifyReply) => {
     const { group_id } = request.params as { group_id: string };
 
-    let group = await prisma.group.findUnique({ where: { group_wid: group_id } });
-    if (!group) {
+    const found = await prisma.group.findUnique({ where: { group_wid: group_id } });
+    if (!found) {
       return reply.status(404).send({ error: 'Grupo não encontrado' });
     }
+    const group = await expirePlanIfNeeded(found);
 
-    if (group.plan_type !== 'FREE' && group.plan_expires_at && group.plan_expires_at < new Date()) {
-      group = await prisma.group.update({
-        where: { id: group.id },
-        data: {
-          plan_type: 'FREE',
-          plan_expires_at: null,
-        },
-      });
-    }
-
-    let planId = 0;
-    if (group.plan_type === 'CUSTOM') planId = 1;
-    if (group.plan_type === 'FULL') planId = 2;
-
-    return reply.send({ plan_type: group.plan_type, plan_id: planId });
+    return reply.send({ plan_type: group.plan_type, plan_id: planIdOf(group.plan_type) });
   });
 
   app.get('/usage', { preHandler: [verifyBotKey] }, async (request: FastifyRequest, reply: FastifyReply) => {

@@ -2,30 +2,55 @@ import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import bcrypt from 'bcrypt';
 import { prisma, getCurrentPeriod } from '../lib/prisma.js';
+import { createResetToken, findUserByResetToken } from '../lib/passwordReset.js';
+import { publicPaymentSelect } from '../lib/payments.js';
+import { limits } from '../lib/rateLimit.js';
+import { isEmailConfigured, sendEmail } from '../services/email.service.js';
+import { allowLoginAttempt, clearLoginAttempts } from '../lib/loginGuard.js';
+import { sessionClaims } from '../lib/session.js';
+import { emailField, passwordField, text } from '../lib/validation.js';
 import { verifyJwt } from '../middlewares/auth.js';
 
 const registerSchema = z.object({
-  name: z.string().min(2),
-  email: z.string().email(),
-  phone: z.string().optional(),
-  password: z.string().min(6),
+  name: text(2, 100),
+  email: emailField,
+  phone: text(0, 30).optional(),
+  password: passwordField,
 });
 
 const loginSchema = z.object({
-  email: z.string().email(),
-  password: z.string(),
+  email: emailField,
+  password: z.string().max(128),
+});
+
+/** Hash de uma senha qualquer: compara mesmo sem usuário, para o tempo de resposta não revelar quais e-mails existem. */
+const DUMMY_HASH = bcrypt.hashSync('minkbot', 10);
+
+/** Contas antigas podem ter maiúsculas no e-mail; as novas são salvas em minúsculas. */
+function findUserByEmail(email: string) {
+  return prisma.user.findFirst({ where: { email: { in: [email, email.toLowerCase()] } } });
+}
+
+const forgotPasswordSchema = z.object({
+  email: emailField,
+});
+
+const resetPasswordSchema = z.object({
+  token: z.string().min(1).max(300),
+  password: passwordField,
 });
 
 export async function authRoutes(app: FastifyInstance) {
-  app.post('/auth/register', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.post('/auth/register', { config: limits.register }, async (request: FastifyRequest, reply: FastifyReply) => {
     const parsed = registerSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({ error: 'Dados inválidos', details: parsed.error.format() });
     }
 
-    const { name, email, phone, password } = parsed.data;
+    const { name, phone, password } = parsed.data;
+    const email = parsed.data.email.toLowerCase();
 
-    const existingUser = await prisma.user.findUnique({ where: { email } });
+    const existingUser = await prisma.user.findFirst({ where: { email: { equals: email, mode: 'insensitive' } } });
     if (existingUser) {
       return reply.status(409).send({ error: 'E-mail já cadastrado' });
     }
@@ -41,10 +66,7 @@ export async function authRoutes(app: FastifyInstance) {
       },
     });
 
-    const token = app.jwt.sign(
-      { sub: user.id, email: user.email, name: user.name },
-      { expiresIn: '7d' }
-    );
+    const token = app.jwt.sign(sessionClaims(user), { expiresIn: '7d' });
 
     return reply.status(201).send({
       user: {
@@ -57,7 +79,7 @@ export async function authRoutes(app: FastifyInstance) {
     });
   });
 
-  app.post('/auth/login', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.post('/auth/login', { config: limits.login }, async (request: FastifyRequest, reply: FastifyReply) => {
     const parsed = loginSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({ error: 'Dados inválidos', details: parsed.error.format() });
@@ -65,20 +87,18 @@ export async function authRoutes(app: FastifyInstance) {
 
     const { email, password } = parsed.data;
 
-    const user = await prisma.user.findUnique({ where: { email } });
-    if (!user) {
-      return reply.status(401).send({ error: 'Credenciais inválidas' });
+    if (!allowLoginAttempt(email)) {
+      return reply.status(429).send({ error: 'Muitas tentativas nesta conta. Aguarde 15 minutos ou use "Esqueci minha senha".' });
     }
 
-    const passwordMatch = await bcrypt.compare(password, user.password_hash);
-    if (!passwordMatch) {
+    const user = await findUserByEmail(email);
+    const passwordMatch = await bcrypt.compare(password, user?.password_hash ?? DUMMY_HASH);
+    if (!user || !passwordMatch) {
       return reply.status(401).send({ error: 'Credenciais inválidas' });
     }
+    clearLoginAttempts(email);
 
-    const token = app.jwt.sign(
-      { sub: user.id, email: user.email, name: user.name },
-      { expiresIn: '7d' }
-    );
+    const token = app.jwt.sign(sessionClaims(user), { expiresIn: '7d' });
 
     return reply.send({
       user: {
@@ -89,6 +109,52 @@ export async function authRoutes(app: FastifyInstance) {
       },
       token,
     });
+  });
+
+  app.post('/auth/forgot-password', { config: limits.forgotPassword }, async (request: FastifyRequest, reply: FastifyReply) => {
+    const parsed = forgotPasswordSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'Informe um e-mail válido.' });
+    }
+    if (!isEmailConfigured()) {
+      request.log.error('SMTP não configurado — recuperação de senha indisponível.');
+      return reply.status(503).send({ error: 'A recuperação de senha está indisponível no momento.' });
+    }
+
+    const user = await findUserByEmail(parsed.data.email);
+    if (user) {
+      const site = process.env.FRONTEND_URL || 'https://www.minkbot.com.br';
+      const link = `${site}/redefinir-senha?token=${createResetToken(user)}`;
+      // Sem await: o tempo de resposta não pode revelar se o e-mail existe.
+      sendEmail(
+        user.email,
+        'Redefinir sua senha do MinkBot',
+        `Oi, ${user.name}!\n\nPara criar uma nova senha, acesse o link abaixo em até 1 hora:\n\n${link}\n\nSe não foi você que pediu, ignore este e-mail.`
+      ).catch((err) => request.log.error({ reason: err?.message }, 'Falha ao enviar e-mail de recuperação'));
+    }
+
+    return reply.send({ message: 'Se houver uma conta com esse e-mail, enviamos um link para redefinir a senha.' });
+  });
+
+  app.post('/auth/reset-password', { config: limits.resetPassword }, async (request: FastifyRequest, reply: FastifyReply) => {
+    const parsed = resetPasswordSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'A senha precisa ter pelo menos 6 caracteres.' });
+    }
+
+    const user = await findUserByResetToken(parsed.data.token);
+    // O password_hash no filtro garante uso único mesmo com duas chamadas ao mesmo tempo.
+    const updated = user && (await prisma.user.updateMany({
+      where: { id: user.id, password_hash: user.password_hash },
+      data: { password_hash: await bcrypt.hash(parsed.data.password, 10) },
+    }));
+    if (!updated?.count) {
+      return reply.status(400).send({ error: 'Link inválido ou vencido. Peça um novo.' });
+    }
+
+    clearLoginAttempts(user!.email);
+
+    return reply.send({ message: 'Senha alterada com sucesso.' });
   });
 
   app.get('/auth/me', { preHandler: [verifyJwt] }, async (request: FastifyRequest, reply: FastifyReply) => {
@@ -115,6 +181,7 @@ export async function authRoutes(app: FastifyInstance) {
               },
             },
             payments: {
+              select: publicPaymentSelect,
               orderBy: { created_at: 'desc' },
               take: 5,
             },

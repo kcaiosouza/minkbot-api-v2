@@ -3,6 +3,12 @@ services:
     image: postgres:16-alpine
     container_name: minkbot-postgres
     restart: unless-stopped
+    # Sem limite, um ataque enche o disco de log e derruba o banco junto.
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     ports:
       # Só escuta em localhost por padrão. Para acessar de fora, defina POSTGRES_BIND=0.0.0.0 no .env.
       - "${POSTGRES_BIND:-127.0.0.1}:5432:5432"
@@ -22,6 +28,8 @@ services:
     build: .
     container_name: minkbot-api-v2
     restart: unless-stopped
+    logging: *logging
+    mem_limit: 768m
     ports:
       - "3333:3333"
     env_file:
@@ -33,6 +41,46 @@ services:
         condition: service_healthy
     volumes:
       - ./cert:/app/cert:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3333/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+  # Cópia do banco todo dia em ./backups (guarda 14 dias). Baixe uma cópia para fora da VPS de vez em quando.
+  # Restaurar: docker compose exec -T postgres pg_restore -U minkbot -d minkbot_v2 --clean --if-exists < backups/ARQUIVO.dump
+  backup:
+    image: postgres:16-alpine
+    container_name: minkbot-backup
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      PGHOST: postgres
+      PGUSER: minkbot
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: minkbot_v2
+    volumes:
+      - ./backups:/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        umask 077
+        while true; do
+          f=/backups/minkbot-$$(date +%Y%m%d-%H%M).dump
+          if pg_dump -Fc -f "$$f.tmp" && pg_restore -l "$$f.tmp" > /dev/null; then
+            mv "$$f.tmp" "$$f" && echo "Backup ok: $$f"
+            find /backups -name 'minkbot-*.dump' -mtime +14 -delete
+            sleep 86400
+          else
+            echo "ERRO NO BACKUP, tentando de novo em 10 min"
+            rm -f "$$f.tmp"
+            sleep 600
+          fi
+        done
 
 volumes:
   postgres_data:

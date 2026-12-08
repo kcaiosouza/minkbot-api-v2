@@ -58,6 +58,7 @@ model Group {
   usages          GroupUsage[]
   payments        Payment[]
 
+  @@index([owner_id])
   @@map("groups")
 }
 
@@ -82,6 +83,8 @@ model GroupFeature {
   feature_slug         String
   is_enabled           Boolean  @default(true)
   custom_monthly_limit Int?
+  /// Até quando o módulo está pago (plano CUSTOM). Só o pagamento altera; o painel mexe apenas em is_enabled.
+  paid_until           DateTime?
   updated_at           DateTime @updatedAt
   group                Group    @relation(fields: [group_id], references: [id], onDelete: Cascade)
   feature              Feature  @relation(fields: [feature_slug], references: [slug], onDelete: Cascade)
@@ -126,5 +129,8 @@ model Payment {
   user           User?          @relation(fields: [user_id], references: [id], onDelete: SetNull)
   group          Group          @relation(fields: [group_id], references: [id], onDelete: Cascade)
 
+  @@index([group_id])
+  @@index([user_id])
+  @@index([status, created_at])
   @@map("payments")
 }

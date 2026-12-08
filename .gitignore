@@ -3,3 +3,4 @@ dist
 .env
 *.log
 cert/*.p12
+backups/
