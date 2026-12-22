@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { prisma, getCurrentPeriod } from '../lib/prisma.js';
 import { ClaimError, issueClaimCode, linkPlaceholderToGroup, recoverGroup } from '../lib/claims.js';
 import { findOrCreateGroupByWid, planIdOf } from '../lib/groups.js';
+import { limitReachedMessage, planRequiredMessage } from '../lib/offers.js';
 import { verifyBotKey } from '../middlewares/auth.js';
 
 const authorizeSchema = z.object({
@@ -105,7 +106,7 @@ export async function botRoutes(app: FastifyInstance) {
         plan_type: group.plan_type,
         limit: 0,
         used: 0,
-        message: '🔒 Esse comando é só para grupos assinantes. Manda `-comprar` para liberar!',
+        message: planRequiredMessage(group.id, feature),
       });
     }
 
@@ -124,7 +125,7 @@ export async function botRoutes(app: FastifyInstance) {
         plan_type: group.plan_type,
         limit,
         used: limit,
-        message: `⚠️ O grupo já usou *${feature.name}* ${limit} ${limit === 1 ? 'vez' : 'vezes'} este mês, que é o limite. Manda \`-comprar\` para usar à vontade!`,
+        message: limitReachedMessage(group.id, feature, limit!),
       });
     }
 
