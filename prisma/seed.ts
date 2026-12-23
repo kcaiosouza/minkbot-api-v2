@@ -39,6 +39,7 @@ const features = [
   { slug: "resumo", name: "Resumo Inteligente com IA", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 11.90 },
   { slug: "imagine", name: "Gerador de Imagens IA", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 9.90 },
   { slug: "mehumilhe", name: "Roast / Stand-up IA", category: "ai", is_free_by_default: false, free_monthly_limit: 2, addon_price: 8.90 },
+  { slug: "piorfinal", name: "Pior Final", category: "games", is_free_by_default: false, free_monthly_limit: 2, addon_price: 7.90 },
   // "ytaudio" é o pacote: -yta, -apt, -tpa, -removerbg
   { slug: "ytaudio", name: "YouTube, Voz & Memes", category: "media", is_free_by_default: false, free_monthly_limit: 2, addon_price: 8.90 },
   { slug: "vozfina", name: "Modificador de Voz (Fina)", category: "media", is_free_by_default: false, free_monthly_limit: 2, addon_price: 4.90 },
